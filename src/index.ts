@@ -208,12 +208,8 @@ const padPng = async (
 
   const decompressed = await zlibDecompress(idatConcat);
 
-  // White padding row for the top
-  const whitePadRow = new Uint8Array(rowBytes);
-  whitePadRow[0] = 0; // None filter
-  whitePadRow.fill(0xff, 1);
-
-  // Split padding: white on top, stretched last row on bottom
+  // Split the padding evenly and stretch the image's own edge rows into it.
+  // Hardcoded white blew out every card with a dark background.
   const topRows = Math.ceil(paddingRows / 2);
   const bottomRows = paddingRows - topRows;
 
@@ -259,15 +255,17 @@ const padPng = async (
   // Re-encode all rows as filter=None using unfiltered pixel data.
   // We can't mix filtered original data with new rows because filters
   // reference neighboring rows, which would be wrong after insertion.
+  const firstRowPixels = unfiltered.subarray(0, pixelBytes);
   const lastRowPixels = unfiltered.subarray((height - 1) * pixelBytes, height * pixelBytes);
 
   const totalRows = topRows + height + bottomRows;
   const newData = new Uint8Array(totalRows * rowBytes);
   let pos = 0;
 
-  // Top white padding
+  // Top: stretch first row
   for (let r = 0; r < topRows; r++) {
-    newData.set(whitePadRow, pos);
+    newData[pos] = 0; // None filter
+    newData.set(firstRowPixels, pos + 1);
     pos += rowBytes;
   }
   // Original image rows (unfiltered)
@@ -462,7 +460,7 @@ export default {
     border-radius: 6px;
     background: #161b22;
     color: #e6edf3;
-    margin-bottom: 1.5rem;
+    margin-bottom: 0.5rem;
   }
   input[type="text"]:focus {
     outline: none;
@@ -532,22 +530,39 @@ export default {
   .preview-error {
     color: #f85149;
   }
-  .checkbox-row {
+  .hint {
+    font-size: 0.8125rem;
+    color: #8b949e;
+    margin: 0 0 1.5rem;
+    min-height: 1.2em;
+  }
+  .hint code {
+    color: #58a6ff;
+    font-family: ui-monospace, monospace;
+  }
+  .ratio-row {
     display: flex;
     align-items: center;
     gap: 0.5rem;
     margin-bottom: 1.5rem;
   }
-  .checkbox-row input[type="checkbox"] {
-    width: 1rem;
-    height: 1rem;
-    accent-color: #58a6ff;
-  }
-  .checkbox-row label {
+  .ratio-row label {
     margin: 0;
     font-size: 0.875rem;
     color: #8b949e;
+  }
+  .ratio-row select {
+    padding: 0.375rem 0.5rem;
+    font-size: 0.875rem;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    color: #e6edf3;
     cursor: pointer;
+  }
+  .ratio-row select:focus {
+    outline: none;
+    border-color: #58a6ff;
   }
 </style>
 </head>
@@ -555,12 +570,17 @@ export default {
 <h1>ghlogo</h1>
 <p class="subtitle">Redirect to GitHub og:image &middot; <a href="https://github.com/heathdutton/ghlogo">Source</a></p>
 
-<label for="input">Owner or Owner/Repo</label>
-<input type="text" id="input" value="microsoft/vscode" placeholder="microsoft/vscode" autocomplete="off" spellcheck="false">
+<label for="input">Owner, Owner/Repo, or paste any GitHub URL</label>
+<input type="text" id="input" value="microsoft/vscode" placeholder="https://github.com/microsoft/vscode" autocomplete="off" spellcheck="false">
+<div class="hint" id="hint"></div>
 
-<div class="checkbox-row">
-  <input type="checkbox" id="ratio-toggle">
-  <label for="ratio-toggle">Normalize Aspect Ratio (3:2)</label>
+<div class="ratio-row">
+  <label for="ratio">Normalize aspect ratio</label>
+  <select id="ratio">
+    <option value="">Off (original)</option>
+    <option value="3:2">3:2</option>
+    <option value="4:3">4:3</option>
+  </select>
 </div>
 
 <div class="output-group">
@@ -598,7 +618,8 @@ export default {
 (function() {
   const baseUrl = '${baseUrl}';
   const input = document.getElementById('input');
-  const ratioToggle = document.getElementById('ratio-toggle');
+  const ratioSel = document.getElementById('ratio');
+  const hint = document.getElementById('hint');
   const urlOut = document.getElementById('url-output');
   const htmlOut = document.getElementById('html-output');
   const mdOut = document.getElementById('md-output');
@@ -609,18 +630,44 @@ export default {
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
+  // First path segment on these is never an owner, so step past it.
+  const RESERVED = ['orgs', 'users', 'sponsors', 'topics', 'collections',
+    'search', 'apps', 'marketplace', 'settings', 'notifications'];
+
+  // Accepts anything you can copy out of the address bar and reduces it to
+  // owner or owner/repo. Everything past the repo (/blob, /tree, /issues) is noise.
+  function normalizeTarget(value) {
+    var s = String(value || '').trim();
+    if (!s) return '';
+    s = s.replace(/^git@[^:]+:/i, '');                                        // git@github.com:owner/repo.git
+    s = s.replace(/^[a-z][a-z0-9+.-]*:\\/\\//i, '');                            // any scheme
+    s = s.replace(/^(www\\.|gist\\.|raw\\.)?github(usercontent)?\\.com(?=\\/|$)/i, '');
+    s = s.replace(/[?#].*$/, '');                                             // query and fragment
+    s = s.replace(/^[\\/@]+/, '').replace(/\\/+$/, '');
+    s = s.replace(/\\.git$/i, '');
+
+    var parts = s.split('/').filter(Boolean);
+    if (!parts.length) return '';
+    // Only an owner follows these, never a repo: /orgs/nodejs/repositories -> nodejs
+    if (RESERVED.indexOf(parts[0].toLowerCase()) !== -1) return parts[1] || '';
+    return parts.slice(0, 2).join('/');
+  }
+
   function update() {
-    const raw = input.value.trim().replace(/^[\\/@]+/, '').replace(/\\/+$/, '');
-    const path = raw || 'microsoft/vscode';
-    const qs = ratioToggle.checked ? '?ratio=3:2' : '';
+    const raw = input.value.trim();
+    const target = normalizeTarget(raw);
+    const path = target || 'microsoft/vscode';
+    const qs = ratioSel.value ? '?ratio=' + ratioSel.value : '';
     const fullUrl = baseUrl + '/' + path + qs;
+
+    hint.innerHTML = (target && target !== raw) ? 'Using <code>' + escapeHtml(target) + '</code>' : '';
 
     urlOut.textContent = fullUrl;
     htmlOut.innerHTML = escapeHtml('<img src="' + fullUrl + '" alt="' + path + '">');
     mdOut.textContent = '![' + path + '](' + fullUrl + ')';
 
     clearTimeout(debounceTimer);
-    if (raw) {
+    if (target) {
       debounceTimer = setTimeout(function() { loadPreview(fullUrl); }, 400);
     } else {
       preview.innerHTML = '<span class="preview-placeholder">Enter an owner or repo to preview</span>';
@@ -635,8 +682,17 @@ export default {
     img.src = url;
   }
 
+  // Rewrite the field itself on paste, so a dropped URL visibly becomes owner/repo.
+  input.addEventListener('paste', function() {
+    setTimeout(function() {
+      const cleaned = normalizeTarget(input.value);
+      if (cleaned && cleaned !== input.value.trim()) input.value = cleaned;
+      update();
+    }, 0);
+  });
+
   input.addEventListener('input', update);
-  ratioToggle.addEventListener('change', update);
+  ratioSel.addEventListener('change', update);
   update();
 
   document.querySelectorAll('.copy-btn').forEach(function(btn) {
